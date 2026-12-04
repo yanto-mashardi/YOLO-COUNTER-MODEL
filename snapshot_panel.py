@@ -35,6 +35,17 @@ def read_snapshot(path):
     return frame, fingerprint
 
 
+def annotate_snapshot(original, detections):
+    annotated = original.copy()
+    draw = ImageDraw.Draw(annotated)
+    for detection in detections:
+        x1, y1, x2, y2 = detection["xyxy"]
+        color = "#00ffff" if detection["kelas"] == "motor" else "#ffdd00"
+        draw.rectangle((x1, y1, x2, y2), outline=color, width=3)
+        draw.text((x1, max(0, y1 - 15)), f"{detection['kelas']} {detection['confidence']:.2f}", fill=color, stroke_width=1, stroke_fill="black")
+    return annotated
+
+
 class SnapshotPanel:
     def __init__(self, parent, root):
         self.root = root
@@ -53,6 +64,7 @@ class SnapshotPanel:
         self.confidence = tk.StringVar(value="0.35")
         self.size = tk.StringVar(value="640")
         self.follow = tk.BooleanVar(value=True)
+        self.save_images = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="Pilih folder snapshot atau satu file gambar.")
         self.details = tk.StringVar(value="")
         controls = ttk.Frame(self.frame)
@@ -72,12 +84,15 @@ class SnapshotPanel:
         ttk.Label(row, text="Input size").pack(side="left")
         ttk.Combobox(row, textvariable=self.size, values=("320", "480", "640", "960"), state="readonly", width=6).pack(side="left", padx=4)
         ttk.Checkbutton(controls, text="Pantau gambar baru otomatis (folder)", variable=self.follow).pack(anchor="w")
+        self.save_checkbox = ttk.Checkbutton(controls, text="Simpan gambar hasil deteksi", variable=self.save_images)
+        self.save_checkbox.pack(anchor="w")
         row = ttk.Frame(controls)
         row.pack(fill="x", pady=5)
         self.start_button = ttk.Button(row, text="Mulai YOLO11n", command=self.start)
         self.start_button.pack(side="left")
         ttk.Button(row, text="Stop", command=self.halt).pack(side="left", padx=5)
         ttk.Button(row, text="Buka hasil CSV", command=self.open_results).pack(side="left")
+        ttk.Button(row, text="Buka folder gambar hasil", command=self.open_images).pack(side="left", padx=5)
         nav = ttk.Frame(self.frame)
         nav.pack(fill="x", pady=4)
         self.previous_button = ttk.Button(nav, text="◀ Sebelumnya", command=lambda: self.navigate(-1))
@@ -95,6 +110,7 @@ class SnapshotPanel:
         self.original = self.image_column(images, "Gambar asli")
         self.annotated = self.image_column(images, "Hasil YOLO11n")
         self.csv_path = None
+        self.images_path = None
         self.update_navigation()
         self.frame.after(100, self.poll)
 
@@ -127,6 +143,8 @@ class SnapshotPanel:
             if not 0 < confidence <= 1:
                 raise ValueError("Confidence harus > 0 dan <= 1.")
             size = int(self.size.get())
+            if self.save_images.get() and source.is_dir() and (self.root / "snapshot_validation").resolve().is_relative_to(source.resolve()):
+                raise ValueError("Pilih folder sumber di luar folder hasil validasi.")
         except ValueError as exc:
             messagebox.showerror("Snapshot", str(exc))
             return
@@ -143,29 +161,33 @@ class SnapshotPanel:
             label.image = None
         self.stop.clear()
         self.start_button.configure(state="disabled")
+        self.save_checkbox.configure(state="disabled")
         self.status.set("Memuat YOLO11n...")
         self.details.set("")
         stamp = datetime.now(ZoneInfo("Asia/Jakarta")).strftime("%Y%m%d_%H%M%S_%f")
         self.csv_path = self.root / "snapshot_validation" / f"snapshot_{stamp}.csv"
-        self.worker = threading.Thread(target=self.run, args=(source, self.device.get(), confidence, size, self.follow.get() and source.is_dir(), self.csv_path), daemon=True)
+        self.images_path = self.csv_path.parent / (self.csv_path.stem + "_images") if self.save_images.get() else None
+        self.worker = threading.Thread(target=self.run, args=(source, self.device.get(), confidence, size, self.follow.get() and source.is_dir(), self.csv_path, self.images_path), daemon=True)
         self.worker.start()
 
     def emit(self, update):
         self.updates.put(update)
 
-    def run(self, source, device, confidence, size, follow, csv_path):
+    def run(self, source, device, confidence, size, follow, csv_path, images_path=None):
         try:
             import torch
             from ultralytics import YOLO
             device = ("0" if torch.cuda.is_available() else "cpu") if device == "auto" else device
             model = YOLO("yolo11n.pt")
             csv_path.parent.mkdir(parents=True, exist_ok=True)
+            if images_path is not None:
+                images_path.mkdir(parents=True, exist_ok=False)
             seen = set()
             processed = 0
             total_car = total_motor = 0
             with csv_path.open("x", newline="", encoding="utf-8-sig") as stream:
                 writer = csv.writer(stream)
-                writer.writerow(["waktu_proses_wib", "file", "jumlah_mobil", "jumlah_motor", "deteksi_json", "total_deteksi_mobil", "total_deteksi_motor"])
+                writer.writerow(["waktu_proses_wib", "file", "jumlah_mobil", "jumlah_motor", "deteksi_json", "total_deteksi_mobil", "total_deteksi_motor", "file_hasil"])
                 stream.flush()
                 while not self.stop.is_set():
                     for path in candidate_images(source):
@@ -188,9 +210,16 @@ class SnapshotPanel:
                             name = CLASSES[int(cls)]
                             counts[name] += 1
                             detections.append({"kelas": name, "confidence": round(conf, 4), "xyxy": [round(x, 2) for x in xy]})
+                        saved = ""
+                        if images_path is not None:
+                            target = images_path / f"{processed + 1:06d}_{path.stem[:100]}_YOLO.jpg"
+                            temporary = target.with_suffix(".tmp")
+                            annotate_snapshot(frame, detections).save(temporary, format="JPEG", quality=95)
+                            temporary.replace(target)
+                            saved = str(target)
                         total_car += counts["mobil"]
                         total_motor += counts["motor"]
-                        writer.writerow([datetime.now(ZoneInfo("Asia/Jakarta")).isoformat(), str(path), counts["mobil"], counts["motor"], json.dumps(detections), total_car, total_motor])
+                        writer.writerow([datetime.now(ZoneInfo("Asia/Jakarta")).isoformat(), str(path), counts["mobil"], counts["motor"], json.dumps(detections), total_car, total_motor, saved])
                         stream.flush()
                         seen.add(key)
                         processed += 1
@@ -234,13 +263,7 @@ class SnapshotPanel:
             original, current_key = read_snapshot(path)
             if key != current_key:
                 raise ValueError("File telah berubah.")
-            annotated = original.copy()
-            draw = ImageDraw.Draw(annotated)
-            for detection in detections:
-                x1, y1, x2, y2 = detection["xyxy"]
-                color = "#00ffff" if detection["kelas"] == "motor" else "#ffdd00"
-                draw.rectangle((x1, y1, x2, y2), outline=color, width=3)
-                draw.text((x1, max(0, y1 - 15)), f"{detection['kelas']} {detection['confidence']:.2f}", fill=color, stroke_width=1, stroke_fill="black")
+            annotated = annotate_snapshot(original, detections)
             for label, image in ((self.original, original), (self.annotated, annotated)):
                 image.thumbnail((max(100, self.frame.winfo_width() // 2 - 20), max(100, self.frame.winfo_height() - 240)))
                 photo = ImageTk.PhotoImage(image, master=label)
@@ -275,6 +298,7 @@ class SnapshotPanel:
                 self.update_navigation()
         if self.worker and not self.worker.is_alive():
             self.start_button.configure(state="normal")
+            self.save_checkbox.configure(state="normal")
         self.frame.after(100, self.poll)
 
     def halt(self):
@@ -286,3 +310,10 @@ class SnapshotPanel:
             os.startfile(str(self.csv_path))
         else:
             messagebox.showinfo("Snapshot", "Belum ada hasil CSV.")
+
+    def open_images(self):
+        if self.images_path and self.images_path.is_dir():
+            import os
+            os.startfile(str(self.images_path))
+        else:
+            messagebox.showinfo("Snapshot", "Aktifkan Simpan gambar hasil deteksi sebelum Mulai YOLO11n.")
