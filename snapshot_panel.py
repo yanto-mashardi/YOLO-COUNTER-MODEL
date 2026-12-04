@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageDraw
 
 EXTENSIONS = {".jpg", ".jpeg", ".png"}
 CLASSES = {2: "mobil", 3: "motor"}
@@ -42,7 +42,12 @@ class SnapshotPanel:
         parent.add(self.frame, text="SNAPSHOT")
         self.stop = threading.Event()
         self.worker = None
-        self.updates = queue.Queue(maxsize=2)
+        self.updates = queue.Queue()
+        self.history = []
+        self.index = -1
+        self.auto_preview = True
+        self.navigation = tk.StringVar(value="0 / 0")
+        self.totals = tk.StringVar(value="Total deteksi gambar: Mobil 0 | Motor 0")
         self.source = tk.StringVar()
         self.device = tk.StringVar(value="auto")
         self.confidence = tk.StringVar(value="0.35")
@@ -73,6 +78,16 @@ class SnapshotPanel:
         self.start_button.pack(side="left")
         ttk.Button(row, text="Stop", command=self.halt).pack(side="left", padx=5)
         ttk.Button(row, text="Buka hasil CSV", command=self.open_results).pack(side="left")
+        nav = ttk.Frame(self.frame)
+        nav.pack(fill="x", pady=4)
+        self.previous_button = ttk.Button(nav, text="◀ Sebelumnya", command=lambda: self.navigate(-1))
+        self.previous_button.pack(side="left")
+        self.next_button = ttk.Button(nav, text="Berikutnya ▶", command=lambda: self.navigate(1))
+        self.next_button.pack(side="left", padx=4)
+        self.pause_button = ttk.Button(nav, text="Jeda tampilan", command=self.toggle_preview)
+        self.pause_button.pack(side="left", padx=4)
+        ttk.Label(nav, textvariable=self.navigation).pack(side="left", padx=8)
+        ttk.Label(self.frame, textvariable=self.totals).pack(anchor="w")
         ttk.Label(self.frame, textvariable=self.status, wraplength=700).pack(anchor="w")
         ttk.Label(self.frame, textvariable=self.details, wraplength=700).pack(anchor="w")
         images = ttk.Frame(self.frame)
@@ -80,6 +95,7 @@ class SnapshotPanel:
         self.original = self.image_column(images, "Gambar asli")
         self.annotated = self.image_column(images, "Hasil YOLO11n")
         self.csv_path = None
+        self.update_navigation()
         self.frame.after(100, self.poll)
 
     def image_column(self, parent, title):
@@ -116,6 +132,15 @@ class SnapshotPanel:
             return
         while not self.updates.empty():
             self.updates.get_nowait()
+        self.history.clear()
+        self.index = -1
+        self.auto_preview = True
+        self.pause_button.configure(text="Jeda tampilan")
+        self.update_navigation()
+        self.totals.set("Total deteksi gambar: Mobil 0 | Motor 0")
+        for label in (self.original, self.annotated):
+            label.configure(image="", text="")
+            label.image = None
         self.stop.clear()
         self.start_button.configure(state="disabled")
         self.status.set("Memuat YOLO11n...")
@@ -126,13 +151,7 @@ class SnapshotPanel:
         self.worker.start()
 
     def emit(self, update):
-        if update[0] != "done":
-            while True:
-                try:
-                    self.updates.get_nowait()
-                except queue.Empty:
-                    break
-        self.updates.put_nowait(update)
+        self.updates.put(update)
 
     def run(self, source, device, confidence, size, follow, csv_path):
         try:
@@ -143,9 +162,10 @@ class SnapshotPanel:
             csv_path.parent.mkdir(parents=True, exist_ok=True)
             seen = set()
             processed = 0
+            total_car = total_motor = 0
             with csv_path.open("x", newline="", encoding="utf-8-sig") as stream:
                 writer = csv.writer(stream)
-                writer.writerow(["waktu_proses_wib", "file", "jumlah_mobil", "jumlah_motor", "deteksi_json"])
+                writer.writerow(["waktu_proses_wib", "file", "jumlah_mobil", "jumlah_motor", "deteksi_json", "total_deteksi_mobil", "total_deteksi_motor"])
                 stream.flush()
                 while not self.stop.is_set():
                     for path in candidate_images(source):
@@ -168,12 +188,13 @@ class SnapshotPanel:
                             name = CLASSES[int(cls)]
                             counts[name] += 1
                             detections.append({"kelas": name, "confidence": round(conf, 4), "xyxy": [round(x, 2) for x in xy]})
-                        writer.writerow([datetime.now(ZoneInfo("Asia/Jakarta")).isoformat(), str(path), counts["mobil"], counts["motor"], json.dumps(detections)])
+                        total_car += counts["mobil"]
+                        total_motor += counts["motor"]
+                        writer.writerow([datetime.now(ZoneInfo("Asia/Jakarta")).isoformat(), str(path), counts["mobil"], counts["motor"], json.dumps(detections), total_car, total_motor])
                         stream.flush()
                         seen.add(key)
                         processed += 1
-                        annotated = Image.fromarray(result.plot()[..., ::-1])
-                        self.emit(("image", frame, annotated, f"{device} | {processed} gambar diproses | Mobil {counts['mobil']} | Motor {counts['motor']}", path.name))
+                        self.emit(("image", path, key, detections, counts, total_car, total_motor, device))
                     if not follow:
                         break
                     if processed == 0:
@@ -183,25 +204,76 @@ class SnapshotPanel:
         except Exception as exc:
             self.emit(("done", f"Error snapshot: {exc}"))
 
-    def poll(self):
+    def update_navigation(self):
+        self.navigation.set(f"{self.index + 1} / {len(self.history)}")
+        self.previous_button.configure(state="normal" if self.index > 0 else "disabled")
+        self.next_button.configure(state="normal" if self.index < len(self.history) - 1 else "disabled")
+
+    def navigate(self, offset):
+        index = self.index + offset
+        if 0 <= index < len(self.history):
+            self.auto_preview = False
+            self.pause_button.configure(text="Lanjut tampilan")
+            self.index = index
+            self.show_current()
+
+    def toggle_preview(self):
+        self.auto_preview = not self.auto_preview
+        self.pause_button.configure(text="Jeda tampilan" if self.auto_preview else "Lanjut tampilan")
+        if self.auto_preview and self.history:
+            self.index = len(self.history) - 1
+            self.show_current()
+
+    def show_current(self):
+        if not 0 <= self.index < len(self.history):
+            return
+        path, key, detections, counts = self.history[self.index]
+        self.details.set(f"{path.name} | Gambar ini: Mobil {counts['mobil']} | Motor {counts['motor']}")
+        self.update_navigation()
         try:
-            update = self.updates.get_nowait()
-        except queue.Empty:
-            update = None
-        if update:
+            original, current_key = read_snapshot(path)
+            if key != current_key:
+                raise ValueError("File telah berubah.")
+            annotated = original.copy()
+            draw = ImageDraw.Draw(annotated)
+            for detection in detections:
+                x1, y1, x2, y2 = detection["xyxy"]
+                color = "#00ffff" if detection["kelas"] == "motor" else "#ffdd00"
+                draw.rectangle((x1, y1, x2, y2), outline=color, width=3)
+                draw.text((x1, max(0, y1 - 15)), f"{detection['kelas']} {detection['confidence']:.2f}", fill=color, stroke_width=1, stroke_fill="black")
+            for label, image in ((self.original, original), (self.annotated, annotated)):
+                image.thumbnail((max(100, self.frame.winfo_width() // 2 - 20), max(100, self.frame.winfo_height() - 240)))
+                photo = ImageTk.PhotoImage(image, master=label)
+                label.configure(image=photo, text="")
+                label.image = photo
+        except (OSError, ValueError) as exc:
+            for label in (self.original, self.annotated):
+                label.configure(image="", text="Gambar tidak tersedia")
+                label.image = None
+            self.details.set(f"{path.name} | {exc}")
+
+    def poll(self):
+        changed = False
+        while True:
+            try:
+                update = self.updates.get_nowait()
+            except queue.Empty:
+                break
             if update[0] == "image":
-                _, original, annotated, status, details = update
-                for label, image in ((self.original, original), (self.annotated, annotated)):
-                    image.thumbnail((max(100, self.frame.winfo_width() // 2 - 20), max(100, self.frame.winfo_height() - 190)))
-                    photo = ImageTk.PhotoImage(image, master=label)
-                    label.configure(image=photo)
-                    label.image = photo
-                self.status.set(status)
-                self.details.set(f"{details} | {status}")
+                _, path, key, detections, counts, total_car, total_motor, device = update
+                self.history.append((path, key, detections, counts))
+                self.totals.set(f"Total deteksi gambar: Mobil {total_car} | Motor {total_motor}")
+                self.status.set(f"{device} | {len(self.history)} gambar diproses")
+                changed = True
             else:
                 self.status.set(update[1])
+        if changed:
+            if self.auto_preview or self.index < 0:
+                self.index = len(self.history) - 1
+                self.show_current()
+            else:
+                self.update_navigation()
         if self.worker and not self.worker.is_alive():
-            # The final frame may still be queued.
             self.start_button.configure(state="normal")
         self.frame.after(100, self.poll)
 
