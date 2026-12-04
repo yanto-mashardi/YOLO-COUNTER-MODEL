@@ -22,8 +22,26 @@ class Panel:
     self.vars={};self.show_video=threading.Event();self.show_video.set();self.archive_thread=None;self.run_mode=None;self.run_config=None
     self.frame=ttk.Frame(parent,padding=8);parent.add(self.frame,text=port.upper())
     tabs=ttk.Notebook(self.frame);tabs.pack(fill="both",expand=True)
-    monitor=ttk.Frame(tabs,padding=8);settings=ttk.Frame(tabs,padding=8);validation=ttk.Frame(tabs,padding=8)
-    tabs.add(monitor,text="Monitoring");tabs.add(settings,text="Konfigurasi");tabs.add(validation,text="Validasi");self.tabs=tabs;self.monitor=monitor
+    monitor=ttk.Frame(tabs,padding=8);settings_tab=ttk.Frame(tabs,padding=8);validation=ttk.Frame(tabs,padding=8)
+    tabs.add(monitor,text="Monitoring");tabs.add(settings_tab,text="Konfigurasi");tabs.add(validation,text="Validasi");self.tabs=tabs;self.monitor=monitor
+    footer=ttk.Frame(settings_tab)
+    footer.pack(side="bottom",fill="x",pady=(4,0))
+    ttk.Button(footer,text="Simpan konfigurasi",command=self.save_settings).pack(fill="x")
+    scroll_area=ttk.Frame(settings_tab)
+    scroll_area.pack(fill="both",expand=True)
+    canvas=tk.Canvas(scroll_area,highlightthickness=0)
+    scrollbar=ttk.Scrollbar(scroll_area,orient="vertical",command=canvas.yview)
+    scrollbar.pack(side="right",fill="y")
+    canvas.pack(side="left",fill="both",expand=True)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    settings=ttk.Frame(canvas,padding=(0,0,6,0))
+    window=canvas.create_window((0,0),window=settings,anchor="nw")
+    settings.bind("<Configure>",lambda event:canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>",lambda event:canvas.itemconfigure(window,width=event.width))
+    def scroll_settings(event):
+        if event.delta:
+            canvas.yview_scroll(-1 if event.delta>0 else 1,"units")
+        return "break"
     def field(k,label,value="",opts=None,secret=False):
         ttk.Label(settings,text=label).pack(anchor="w")
         v=tk.StringVar(value=value);self.vars[k]=v
@@ -57,8 +75,9 @@ class Panel:
     field("archive","Folder ekspor CSV / Google Drive (opsional)","")
     ttk.Button(settings,text="Pilih folder arsip",command=lambda:self.vars["archive"].set(filedialog.askdirectory())).pack(anchor="w")
     ttk.Button(settings,text="Test sumber video / atur ROI",command=self.edit_line).pack(fill="x",pady=4)
-    ttk.Button(settings,text="Simpan konfigurasi",command=self.save_settings).pack(fill="x",pady=4)
     ttk.Button(settings,text="Periksa otorisasi BIMA2",command=self.check_api).pack(fill="x")
+    for widget in [canvas,scrollbar,settings,*settings.winfo_children()]:
+        widget.bind("<MouseWheel>",scroll_settings,add="+")
     row=ttk.Frame(monitor);row.pack(fill="x",pady=4)
     for name,fn in [("Start",self.start),("Stop",self.halt),("Ekspor CSV",self.export)]:
         ttk.Button(row,text=name,command=fn).pack(side="left",expand=True,fill="x")
@@ -386,7 +405,7 @@ class Panel:
         w=csv.writer(f);w.writerow(["timestamp_wib","jumlah_mobil","jumlah_motor"]);w.writerows(self.store.rows(self.port))
     messagebox.showinfo("Ekspor",str(p/name))
 def main():
- root=tk.Tk();root.title("BIMA2 | YOLO Counter Model");root.geometry("1250x950")
+ root=tk.Tk();root.title("BIMA2 | YOLO Counter Model");root.geometry(f"{min(1250,root.winfo_screenwidth()-40)}x{min(950,root.winfo_screenheight()-90)}")
  ttk.Label(root,text="YOLO Counter Model — Bengkalis & Pakning",font=("Segoe UI",18,"bold")).pack(pady=8)
  body=ttk.Notebook(root);body.pack(fill="both",expand=True)
  panels=[Panel(body,p) for p in ("bengkalis","pakning")]
