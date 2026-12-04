@@ -1,5 +1,6 @@
 """Local validation of incoming CCTV snapshots."""
 import csv
+import hashlib
 import io
 import json
 import queue
@@ -27,13 +28,14 @@ def candidate_images(source):
 
 def read_snapshot(path):
     before = path.stat()
-    with Image.open(io.BytesIO(path.read_bytes())) as image:
+    data = path.read_bytes()
+    with Image.open(io.BytesIO(data)) as image:
         frame = image.convert("RGB")
     after = path.stat()
     fingerprint = (str(path), after.st_size, after.st_mtime_ns)
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ValueError("File still changing")
-    return frame, fingerprint
+    return frame, fingerprint, hashlib.sha256(data).hexdigest()
 
 
 def annotate_snapshot(original, detections):
@@ -62,6 +64,7 @@ class SnapshotPanel:
         self.navigation = tk.StringVar(value="0 / 0")
         self.totals = tk.StringVar(value="Total deteksi gambar: Mobil 0 | Motor 0")
         self.source = tk.StringVar()
+        self.output = tk.StringVar(value=str(self.root / "snapshot_validation"))
         self.device = tk.StringVar(value="auto")
         self.model = tk.StringVar(value="yolo11n.pt")
         self.confidence = tk.StringVar(value="0.35")
@@ -78,6 +81,13 @@ class SnapshotPanel:
         ttk.Entry(row, textvariable=self.source).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="Folder", command=self.choose_folder).pack(side="left")
         ttk.Button(row, text="File", command=self.choose_file).pack(side="left")
+        ttk.Label(controls, text="Folder penyimpanan hasil CSV dan gambar").pack(anchor="w")
+        row = ttk.Frame(controls)
+        row.pack(fill="x")
+        self.output_entry = ttk.Entry(row, textvariable=self.output)
+        self.output_entry.pack(side="left", fill="x", expand=True)
+        self.output_button = ttk.Button(row, text="Pilih folder hasil", command=self.choose_output)
+        self.output_button.pack(side="left")
         row = ttk.Frame(controls)
         row.pack(fill="x", pady=5)
         ttk.Label(row, text="Model YOLO").pack(side="left")
@@ -138,6 +148,11 @@ class SnapshotPanel:
         if value:
             self.source.set(value)
 
+    def choose_output(self):
+        value = filedialog.askdirectory()
+        if value:
+            self.output.set(value)
+
     def start(self):
         if self.worker and self.worker.is_alive():
             return
@@ -152,9 +167,13 @@ class SnapshotPanel:
             model_name = self.model.get()
             if model_name not in self.models:
                 raise ValueError("Pilih model YOLO yang tersedia.")
-            if self.save_images.get() and source.is_dir() and (self.root / "snapshot_validation").resolve().is_relative_to(source.resolve()):
-                raise ValueError("Pilih folder sumber di luar folder hasil validasi.")
-        except ValueError as exc:
+            output = Path(self.output.get().strip()).expanduser().resolve()
+            if not self.output.get().strip():
+                raise ValueError("Pilih folder penyimpanan hasil.")
+            if self.save_images.get() and source.is_dir() and output.is_relative_to(source.resolve()):
+                raise ValueError("Folder hasil gambar harus berada di luar folder sumber.")
+            output.mkdir(parents=True, exist_ok=True)
+        except (ValueError, OSError) as exc:
             messagebox.showerror("Snapshot", str(exc))
             return
         while not self.updates.empty():
@@ -172,10 +191,12 @@ class SnapshotPanel:
         self.start_button.configure(state="disabled")
         self.save_checkbox.configure(state="disabled")
         self.model_selector.configure(state="disabled")
+        self.output_entry.configure(state="disabled")
+        self.output_button.configure(state="disabled")
         self.status.set(f"Memuat {model_name}...")
         self.details.set("")
         stamp = datetime.now(ZoneInfo("Asia/Jakarta")).strftime("%Y%m%d_%H%M%S_%f")
-        self.csv_path = self.root / "snapshot_validation" / f"snapshot_{Path(model_name).stem}_{stamp}.csv"
+        self.csv_path = output / f"snapshot_{Path(model_name).stem}_{stamp}.csv"
         self.images_path = self.csv_path.parent / (self.csv_path.stem + "_images") if self.save_images.get() else None
         self.worker = threading.Thread(target=self.run, args=(source, self.device.get(), confidence, size, self.follow.get() and source.is_dir(), self.csv_path, self.images_path, model_name), daemon=True)
         self.worker.start()
@@ -197,7 +218,7 @@ class SnapshotPanel:
             total_car = total_motor = 0
             with csv_path.open("x", newline="", encoding="utf-8-sig") as stream:
                 writer = csv.writer(stream)
-                writer.writerow(["waktu_proses_wib", "file", "jumlah_mobil", "jumlah_motor", "deteksi_json", "total_deteksi_mobil", "total_deteksi_motor", "file_hasil", "model", "device", "confidence", "input_size", "waktu_inferensi_ms"])
+                writer.writerow(["waktu_proses_wib", "file", "jumlah_mobil", "jumlah_motor", "deteksi_json", "total_deteksi_mobil", "total_deteksi_motor", "file_hasil", "model", "device", "confidence", "input_size", "waktu_inferensi_ms", "nama_snapshot", "path_relatif_snapshot", "sha256_snapshot", "ukuran_snapshot_byte"])
                 stream.flush()
                 while not self.stop.is_set():
                     for path in candidate_images(source):
@@ -208,7 +229,7 @@ class SnapshotPanel:
                             key = (str(path), stat.st_size, stat.st_mtime_ns)
                             if key in seen:
                                 continue
-                            frame, key = read_snapshot(path)
+                            frame, key, digest = read_snapshot(path)
                             if key in seen:
                                 continue
                         except (OSError, ValueError):
@@ -231,7 +252,7 @@ class SnapshotPanel:
                             saved = str(target)
                         total_car += counts["mobil"]
                         total_motor += counts["motor"]
-                        writer.writerow([datetime.now(ZoneInfo("Asia/Jakarta")).isoformat(), str(path), counts["mobil"], counts["motor"], json.dumps(detections), total_car, total_motor, saved, model_name, device, confidence, size, round(elapsed_ms, 2)])
+                        writer.writerow([datetime.now(ZoneInfo("Asia/Jakarta")).isoformat(), str(path), counts["mobil"], counts["motor"], json.dumps(detections), total_car, total_motor, saved, model_name, device, confidence, size, round(elapsed_ms, 2), path.name, path.relative_to(source).as_posix() if source.is_dir() else path.name, digest, key[1]])
                         stream.flush()
                         seen.add(key)
                         processed += 1
@@ -272,7 +293,7 @@ class SnapshotPanel:
         self.details.set(f"{path.name} | Gambar ini: Mobil {counts['mobil']} | Motor {counts['motor']}")
         self.update_navigation()
         try:
-            original, current_key = read_snapshot(path)
+            original, current_key, _ = read_snapshot(path)
             if key != current_key:
                 raise ValueError("File telah berubah.")
             annotated = annotate_snapshot(original, detections)
@@ -312,6 +333,8 @@ class SnapshotPanel:
             self.start_button.configure(state="normal")
             self.save_checkbox.configure(state="normal")
             self.model_selector.configure(state="readonly")
+            self.output_entry.configure(state="normal")
+            self.output_button.configure(state="normal")
         self.frame.after(100, self.poll)
 
     def halt(self):
