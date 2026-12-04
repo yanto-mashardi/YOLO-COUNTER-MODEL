@@ -9,6 +9,7 @@ import cv2,torch
 from PIL import Image,ImageTk
 from ultralytics import YOLO
 from video_source import youtube_url,resolve
+from snapshot_panel import SnapshotPanel
 from support import save_profile,load_profile,metrics,archive
 from core import request,Crossing,Store,now,send_pending,roi_bounds,roi_pixels,inside_roi,vehicle_group,add_count
 ROOT=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"YOLO_COUNTER_MODEL"
@@ -409,10 +410,12 @@ def main():
  ttk.Label(root,text="YOLO Counter Model — Bengkalis & Pakning",font=("Segoe UI",18,"bold")).pack(pady=8)
  body=ttk.Notebook(root);body.pack(fill="both",expand=True)
  panels=[Panel(body,p) for p in ("bengkalis","pakning")]
+ snapshot=SnapshotPanel(body,ROOT)
  def close():
     for p in panels:p.halt()
+    snapshot.halt()
     def finish():
-        if any(t and t.is_alive() for p in panels for t in (p.worker,p.sender,p.archive_thread)):
+        if (snapshot.worker and snapshot.worker.is_alive()) or any(t and t.is_alive() for p in panels for t in (p.worker,p.sender,p.archive_thread)):
             root.after(200,finish);return
         root.destroy()
     finish()
