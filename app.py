@@ -410,7 +410,7 @@ def main():
  ttk.Label(root,text="YOLO Counter Model — Bengkalis & Pakning",font=("Segoe UI",18,"bold")).pack(pady=8)
  body=ttk.Notebook(root);body.pack(fill="both",expand=True)
  panels=[Panel(body,p) for p in ("bengkalis","pakning")]
- snapshot=SnapshotPanel(body,ROOT)
+ snapshot=SnapshotPanel(body,ROOT,MODELS)
  def close():
     for p in panels:p.halt()
     snapshot.halt()
